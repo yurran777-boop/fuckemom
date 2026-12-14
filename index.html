@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Gym Timer</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#111;--fg:#fff;--ac:#ff5a1f;--work:#1db954;--rest:#e0a100;--card:#1e1e1e}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:12px;transition:background .3s}
+body.work{background:#0d3b1e}body.rest{background:#3d2d00}body.prep{background:#3a1500}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-bottom:10px}
+.tabs button{background:var(--card);color:var(--fg);border:0;border-radius:20px;padding:8px 14px;font-size:15px}
+.tabs button.on{background:var(--ac)}
+.cfg{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin:6px 0}
+.cfg label{display:flex;flex-direction:column;font-size:12px;color:#aaa;align-items:center}
+.cfg input{width:78px;font-size:20px;text-align:center;background:var(--card);color:var(--fg);border:0;border-radius:10px;padding:8px}
+#phase{font-size:22px;letter-spacing:2px;margin-top:14px;text-transform:uppercase;min-height:28px}
+#time{font-size:min(30vw,130px);font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
+#sub{font-size:20px;color:#ddd;min-height:26px;text-align:center}
+.ctrl{display:flex;gap:12px;margin-top:18px}
+.ctrl button{border:0;border-radius:50px;padding:16px 34px;font-size:20px;color:#fff;background:var(--ac)}
+.ctrl button.sec{background:var(--card)}
+#round{background:var(--work);display:none}
+#log{margin-top:14px;font-size:14px;color:#bbb;text-align:center}
+</style></head><body>
+<div class="tabs" id="tabs"></div>
+<div class="cfg" id="cfg"></div>
+<div id="phase">Готов</div>
+<div id="time">00:00</div>
+<div id="sub"></div>
+<div class="ctrl">
+<button id="go">Старт</button>
+<button id="round">+ Раунд</button>
+<button class="sec" id="reset">Сброс</button>
+</div>
+<div id="log"></div>
+<script>
+const tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();}
+const $=id=>document.getElementById(id);
+const LAPF=[['laps','Круги',1],['lrest','Отдых между кругами, сек',60]];
+const MODES={
+ fortime:{n:'For Time',f:[['cap','Лимит, мин',0]]},
+ amrap:{n:'AMRAP',f:[['min','Минуты',12],...LAPF]},
+ emom:{n:'EMOM',f:[['min','Минуты',10],['int','Интервал, сек',60],...LAPF]},
+ tabata:{n:'Tabata',f:[['work','Работа',20],['rest','Отдых',10],['rounds','Раунды',8],...LAPF]},
+ inter:{n:'Интервалы',f:[['work','Работа',40],['rest','Отдых',20],['rounds','Раунды',10],...LAPF]},
+ custom:{n:'Таймер',f:[['min','Минуты',5]]}
+};
+let mode='amrap',vals={},st=null,tick=null,ac=null,wl=null,scores=[],curLap=0,segs=[];
+function beep(f=880,d=.15){try{ac=ac||new (window.AudioContext||webkitAudioContext)();const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=f;o.connect(g);g.connect(ac.destination);g.gain.value=.3;o.start();o.stop(ac.currentTime+d);}catch(e){}
+ if(navigator.vibrate)navigator.vibrate(d*500);if(tg&&tg.HapticFeedback)tg.HapticFeedback.impactOccurred('medium');}
+function fmt(s){s=Math.max(0,Math.ceil(s));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
+const v=k=>+vals[mode+k]||0;
+function build(){
+ const L=Math.max(1,v('laps')||1),B=v('lrest'),out=[];
+ for(let l=0;l<L;l++){
+  if(l>0&&B>0)out.push({t:'lap',dur:B,lap:l});
+  if(mode==='amrap'||mode==='custom'){out.push({t:'work',dur:v('min')*60,lap:l,kind:mode});}
+  else if(mode==='emom'){const T=v('min')*60,I=v('int')||60,n=Math.ceil(T/I);
+   for(let i=0;i<n;i++)out.push({t:'work',dur:Math.min(I,T-i*I),lap:l,kind:'emom',i,n});}
+  else if(mode==='tabata'||mode==='inter'){const W=v('work'),R=v('rest'),N=v('rounds');
+   for(let i=0;i<N;i++){out.push({t:'work',dur:W,lap:l,kind:'int',i,n:N});if(i<N-1&&R>0)out.push({t:'rest',dur:R,lap:l,i,n:N});}}
+ }
+ let c=0;out.forEach(x=>{x.s=c;c+=x.dur;x.L=L;});return out;}
+function total(){if(mode==='fortime')return 0;const b=build();return b.length?b[b.length-1].s+b[b.length-1].dur:0;}
+function renderTabs(){$('tabs').innerHTML='';for(const k in MODES){const b=document.createElement('button');b.textContent=MODES[k].n;b.className=k===mode?'on':'';b.onclick=()=>{if(st)return;mode=k;renderTabs();renderCfg();idle();};$('tabs').appendChild(b);}}
+function renderCfg(){const c=$('cfg');c.innerHTML='';MODES[mode].f.forEach(([k,l,d])=>{if(vals[mode+k]===undefined)vals[mode+k]=d;const lb=document.createElement('label');lb.textContent=l;const i=document.createElement('input');i.type='number';i.inputMode='numeric';i.value=vals[mode+k];i.oninput=()=>{vals[mode+k]=+i.value;idle();};lb.appendChild(i);c.appendChild(lb);});}
+function idle(){document.body.className='';$('phase').textContent='Готов';$('sub').textContent='';$('log').textContent='';
+ $('time').textContent=mode==='fortime'?'00:00':fmt(total());$('round').style.display='none';
+ $('sub').textContent=mode!=='fortime'&&mode!=='custom'?'Всего: '+fmt(total()):'';}
+function start(){
+ if(ac&&ac.state==='suspended')ac.resume();beep(660,.05);
+ segs=build();scores=[];curLap=0;
+ st={t0:performance.now(),prep:10,paused:false,pausedAt:0,lastSec:null,lastIdx:-2};
+ $('go').textContent='Пауза';$('round').style.display=(mode==='amrap'||mode==='fortime')?'inline-block':'none';
+ $('round').textContent=mode==='fortime'?'Сплит':'+ Раунд';$('log').textContent='';
+ if(navigator.wakeLock)navigator.wakeLock.request('screen').then(w=>wl=w).catch(()=>{});
+ tick=setInterval(loop,100);loop();}
+function stop(done){clearInterval(tick);tick=null;if(wl){wl.release();wl=null;}
+ $('go').textContent='Старт';
+ if(done){document.body.className='';$('phase').textContent='Финиш!';beep(520,.6);
+  if(mode==='amrap'){const L=Math.max(1,v('laps')||1),a=[];for(let i=0;i<L;i++)a.push(scores[i]||0);
+   $('log').textContent='Раундов по кругам: '+a.join(' / ')+' (всего '+a.reduce((x,y)=>x+y,0)+')';}}
+ st=null;}
+function cue(sec){if(sec!==st.lastSec){st.lastSec=sec;if(sec<=3&&sec>=1)beep(880,.12);}}
+function loop(){
+ if(st.paused)return;
+ let e=(performance.now()-st.t0)/1000;
+ if(e<st.prep){document.body.className='prep';$('phase').textContent='Приготовься';$('time').textContent=Math.ceil(st.prep-e);cue(Math.ceil(st.prep-e));return;}
+ e-=st.prep;
+ if(mode==='fortime'){const cap=v('cap')*60;document.body.className='work';$('phase').textContent='Работай';
+  if(st.lastIdx===-2){beep(1200,.4);st.lastIdx=0;}
+  $('time').textContent=fmt(Math.floor(e));if(cap&&e>=cap)return stop(true);
+  if(cap)$('sub').textContent='Лимит '+fmt(cap);return;}
+ let idx=segs.findIndex(x=>e<x.s+x.dur);if(idx<0)return stop(true);
+ const sg=segs[idx],r=sg.s+sg.dur-e,L=sg.L,lapTxt=L>1?'Круг '+(sg.lap+1)+' / '+L:'';
+ curLap=sg.lap;
+ if(st.lastIdx!==idx){beep(sg.t==='work'?1200:600,.3);st.lastIdx=idx;}
+ document.body.className=sg.t==='work'?'work':'rest';
+ const tot=segs[segs.length-1].s+segs[segs.length-1].dur;
+ if(sg.t==='lap'){$('phase').textContent='Отдых между кругами';$('sub').textContent='Следующий: круг '+(sg.lap+1)+' / '+L;}
+ else if(sg.kind==='amrap'){$('phase').textContent='AMRAP';$('sub').textContent=[lapTxt,'Раундов: '+(scores[sg.lap]||0)].filter(Boolean).join(' · ');}
+ else if(sg.kind==='custom'){$('phase').textContent='Таймер';$('sub').textContent='';}
+ else if(sg.kind==='emom'){$('phase').textContent='Минута '+(sg.i+1)+' / '+sg.n;$('sub').textContent=[lapTxt,'Всего: '+fmt(tot-e)].filter(Boolean).join(' · ');}
+ else{$('phase').textContent=sg.t==='work'?'Работа':'Отдых';$('sub').textContent=[lapTxt,'Раунд '+(sg.i+1)+' / '+sg.n].filter(Boolean).join(' · ');}
+ $('time').textContent=fmt(r);cue(Math.ceil(r));}
+$('go').onclick=()=>{if(!st)return start();
+ if(st.paused){st.t0+=performance.now()-st.pausedAt;st.paused=false;$('go').textContent='Пауза';}
+ else{st.paused=true;st.pausedAt=performance.now();$('go').textContent='Дальше';}};
+$('reset').onclick=()=>{stop(false);idle();};
+$('round').onclick=()=>{if(!st)return;if(mode==='amrap'){scores[curLap]=(scores[curLap]||0)+1;beep(1000,.08);}
+ else{const e=(performance.now()-st.t0)/1000-st.prep;if(e>0){$('log').innerHTML+=fmt(Math.floor(e))+' &nbsp; ';beep(1000,.08);}}};
+renderTabs();renderCfg();idle();
+</script></body></html>
